@@ -11,6 +11,16 @@ void PresenterInit();
 void RenderSize(uint32_t& width, uint32_t& height);
 // The primary display's refresh rate (the frame cap with vsync on).
 uint32_t DisplayRefreshHz();
+// The same, exact (119.88 where Windows lists 119 Hz).
+double DisplayRefreshExact();
+// Frame pacing for the settings now: the frame limiter's interval in microseconds and, with vsync, how many
+// display refreshes each frame waits for (Present's sync interval).
+struct FramePacing
+{
+    double intervalUs;
+    uint32_t syncInterval;
+};
+FramePacing PresenterFramePacing();
 // Called from VdSwap: the guest finished a frame.
 void PresenterSubmitFrame(uint64_t frame);
 // Shows a CPU-side RGBA8 image (scaled 1:1 into the 1280x720 back buffer).

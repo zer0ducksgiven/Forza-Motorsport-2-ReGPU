@@ -1666,7 +1666,8 @@ GUEST_EXPORT(VdSwap)
     // Frame limiter (settings: max FPS, the display's refresh with vsync): the title's render
     // thread waits for its next frame slot. Vblanks run faster than the cap, so menus (which
     // present every second vblank) and races (every vblank) both reach it.
-    const int64_t minFrameUs = int64_t(1000000 / FrameCap());
+    FrameCap(); // (logs the cap when it changes)
+    const int64_t minFrameUs = int64_t(PresenterFramePacing().intervalUs);
     if (minFrameUs)
     {
         static auto next = Clock::now();

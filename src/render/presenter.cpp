@@ -3,6 +3,7 @@
 // the guest. Until the D3D hooks draw real content the frame is a clear
 // whose shade pulses with the frame count, proving the path end to end.
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -852,17 +853,53 @@ void PresenterPresent()
     PresentNow();
 }
 
+// FM2_TRACE_PRESENTS=1 (live): every 300 frames, how many display refreshes each frame stayed on screen for (from
+// the swap chain's statistics; frames counted one at a time only). Even pacing is one bar: a cap the display
+// can't divide evenly alternates two, and a limiter a little slower than the display shows a repeat now and then.
+static void TracePresents(uint32_t sync)
+{
+    static LiveSwitch trace("FM2_TRACE_PRESENTS");
+    static UINT lastPresent = 0, lastRefresh = 0;
+    static uint32_t frames = 0, counts[8] = {};
+    if (!trace)
+    {
+        lastPresent = frames = 0;
+        return;
+    }
+    DXGI_FRAME_STATISTICS st{};
+    if (FAILED(g_p.swapChain->GetFrameStatistics(&st)) || st.PresentCount == lastPresent)
+        return;
+    if (lastPresent && st.PresentCount == lastPresent + 1)
+    {
+        counts[std::min<UINT>(st.SyncRefreshCount - lastRefresh, 7)]++;
+        frames++;
+    }
+    lastPresent = st.PresentCount;
+    lastRefresh = st.SyncRefreshCount;
+    if (frames >= 300)
+    {
+        Log("presents: refreshes per frame 1:%u 2:%u 3:%u 4:%u 5:%u 6:%u 7+:%u other:%u (sync interval %u, display %.3f Hz, limiter %.1f fps)",
+            counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7], counts[0], sync, DisplayRefreshExact(),
+            1e6 / PresenterFramePacing().intervalUs);
+        frames = 0;
+        for (uint32_t& c : counts)
+            c = 0;
+    }
+}
+
 static void PresentNow()
 {
     // Vsync: wait for the display's refresh; off: present at once (tearing allowed).
     if (g_p.ready && g_p.swapChain)
     {
         FsrFgBeforePresent();
-        if (GetSettings().vsync)
-            g_p.swapChain->Present(1, 0);
+        const uint32_t sync = GetSettings().vsync ? PresenterFramePacing().syncInterval : 0;
+        if (sync)
+            g_p.swapChain->Present(sync, 0);
         else
             g_p.swapChain->Present(0, DXGI_PRESENT_ALLOW_TEARING);
         g_presents++;
+        TracePresents(sync);
     }
 }
 
@@ -873,4 +910,70 @@ uint32_t DisplayRefreshHz()
     if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1)
         return mode.dmDisplayFrequency;
     return 60;
+}
+
+double DisplayRefreshExact()
+{
+    static const double hz = [] {
+        // The primary display (the one at 0,0) in the active display configuration: its rate as a fraction.
+        const double whole = double(DisplayRefreshHz());
+        double exact = whole;
+        UINT32 pathCount = 0, modeCount = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) == ERROR_SUCCESS)
+        {
+            std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+            std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+            if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) == ERROR_SUCCESS)
+            {
+                for (UINT32 i = 0; i < pathCount; i++)
+                {
+                    const DISPLAYCONFIG_PATH_INFO& path = paths[i];
+                    const UINT32 m = path.sourceInfo.modeInfoIdx;
+                    if (m >= modeCount || modes[m].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+                        continue;
+                    if (modes[m].sourceMode.position.x != 0 || modes[m].sourceMode.position.y != 0)
+                        continue;
+                    const DISPLAYCONFIG_RATIONAL r = path.targetInfo.refreshRate;
+                    // (Only a rate that rounds to the listed one: anything else is not the mode in use.)
+                    if (r.Numerator && r.Denominator && std::abs(double(r.Numerator) / r.Denominator - whole) < 1.0)
+                        exact = double(r.Numerator) / r.Denominator;
+                    break;
+                }
+            }
+        }
+        Log("presenter: display refresh %.3f Hz", exact);
+        return exact;
+    }();
+    return hz;
+}
+
+// With vsync the display paces the frames: a limiter a little slower than the display (a cap of 119 on a
+// 119.88 Hz screen, as the whole-Hz rate gave) repeats a frame about every second (report #88). So with vsync on
+// and a cap at about the refresh rate or above, or about a half, third or quarter of it (within 2%), each frame waits for 1
+// (or 2, 3, 4) refreshes and the limiter runs 0.3% faster than that, only keeping the game from running ahead.
+// Other caps, and vsync off, keep the plain limiter at the cap.
+FramePacing PresenterFramePacing()
+{
+    const Settings& s = GetSettings();
+    const double cap = std::max(30.0, double(s.maxFps));
+    static LiveSwitch old("FM2_OLD_PACING"); // A/B: the limiter at the whole-Hz rate, one refresh per frame
+    if (old)
+        return { 1e6 / (s.vsync ? std::min(cap, double(DisplayRefreshHz())) : cap), 1 };
+    if (s.vsync)
+    {
+        const double refresh = DisplayRefreshExact();
+        uint32_t n = 0;
+        if (cap >= refresh * 0.98)
+            n = 1;
+        else if (!FsrFgHasSwapChain()) // (frame generation paces its own presents)
+        {
+            const double k = std::round(refresh / cap);
+            if (k >= 2 && k <= 4 && std::abs(refresh / k - cap) <= 0.02 * cap)
+                n = uint32_t(k);
+        }
+        if (n)
+            return { 1e6 * n / refresh / 1.003, n };
+        return { 1e6 / std::min(cap, refresh), 1 };
+    }
+    return { 1e6 / cap, 1 };
 }

@@ -29,10 +29,17 @@ uint64_t g_tscStart = 0;  // its value when the process started
 
 // KeTimeStampBundle: InterruptTime (100 ns since boot), SystemTime
 // (FILETIME), TickCount (ms). The title polls it for timing.
+// TickCount's zero (hooks/frame_clock.cpp reads it exactly between the thread's updates).
+const Clock::time_point g_tickEpoch = Clock::now();
+uint32_t HostTickCount()
+{
+    return uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - g_tickEpoch).count());
+}
+
 void TimeStampThread()
 {
     SetThreadDescription(GetCurrentThread(), L"timestamp bundle");
-    const auto start = Clock::now();
+    const auto start = g_tickEpoch;
     for (;;)
     {
         const uint32_t bundle = g_title.keTimeStampBundle;
@@ -63,6 +70,12 @@ double MeasureTsc()
     // multi-GHz TSC overflows it, so titles must see a scaled timebase.
     return double(t1 - t0) / seconds;
 }
+}
+
+// KeTimeStampBundle.TickCount as it is now (hooks/frame_clock.cpp).
+uint32_t TitleTickCount()
+{
+    return HostTickCount();
 }
 
 void GpuInit();
