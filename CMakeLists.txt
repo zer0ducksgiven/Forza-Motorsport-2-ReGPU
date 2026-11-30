@@ -39,6 +39,11 @@ target_compile_options(fm2_ppc PRIVATE -gline-tables-only "/FI${CMAKE_SOURCE_DIR
 if(FM2_PPC_FORCE_INCLUDE)
     target_compile_options(fm2_ppc PRIVATE "/FI${FM2_PPC_FORCE_INCLUDE}")
 endif()
+# -DFM2_PPC_EXTRA_FLAGS="<flags>" adds compiler flags to the generated code only (codegen A/B tests).
+if(FM2_PPC_EXTRA_FLAGS)
+    separate_arguments(FM2_PPC_EXTRA_LIST NATIVE_COMMAND "${FM2_PPC_EXTRA_FLAGS}")
+    target_compile_options(fm2_ppc PRIVATE ${FM2_PPC_EXTRA_LIST})
+endif()
 # -DFM2_PPC_ALIGN_FUNCTIONS=64 starts every generated function on a 64-byte boundary, so a change
 # to one chunk can't shift the cache-line alignment of all the code linked after it (A/B tests).
 if(FM2_PPC_ALIGN_FUNCTIONS)

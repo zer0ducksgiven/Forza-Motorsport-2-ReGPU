@@ -18,6 +18,13 @@
 #include "log.h"
 #include "memory.h"
 
+// r11 is a local of the recompiled code with non_argument_as_local: not in the context.
+#ifdef PPC_CONFIG_NON_ARGUMENT_AS_LOCAL
+#define FM2_CTX_R11 0u
+#else
+#define FM2_CTX_R11 ctx.r11.u32
+#endif
+
 PPC_FUNC_IMPL(__imp__sub_82369340);
 extern std::atomic<uint32_t> g_titleWaitAddress;
 
@@ -351,7 +358,7 @@ PPC_FUNC(sub_8272F650)
             r6Before = blob(ctx.r6.u32, 0x200);
         }
         const uint32_t regsBefore[] = { uint32_t(ctx.lr), ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, ctx.r7.u32, ctx.r8.u32, ctx.r9.u32,
-            ctx.r10.u32, ctx.r11.u32, ctx.r22.u32, ctx.r24.u32, ctx.r25.u32, ctx.r26.u32, ctx.r27.u32, ctx.r28.u32, ctx.r29.u32, ctx.r30.u32, ctx.r31.u32 };
+            ctx.r10.u32, FM2_CTX_R11, ctx.r22.u32, ctx.r24.u32, ctx.r25.u32, ctx.r26.u32, ctx.r27.u32, ctx.r28.u32, ctx.r29.u32, ctx.r30.u32, ctx.r31.u32 };
         __imp__sub_8272F650(ctx, base);
         g_patchConfig.store(entry);
         if (capture)

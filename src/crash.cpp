@@ -58,7 +58,11 @@ LONG WINAPI OnCrash(EXCEPTION_POINTERS* info)
         Log("CRASH: guest lr %08llX r1 %08X r3 %08X", thread->ctx->lr, thread->ctx->r1.u32, thread->ctx->r3.u32); // (ctr is a local of the recompiled code)
         // What the object registers point at (a wiped object shows here as zeros or as whatever
         // overwrote it).
-#ifdef PPC_CONFIG_NON_VOLATILE_AS_LOCAL
+#if defined(PPC_CONFIG_NON_VOLATILE_AS_LOCAL) && defined(PPC_CONFIG_NON_ARGUMENT_AS_LOCAL)
+        // r11-r12 and r14-r31 are locals of the recompiled code.
+        const PPCRegister* regs[] = { &thread->ctx->r3 };
+        const char* names[] = { "r3" };
+#elif defined(PPC_CONFIG_NON_VOLATILE_AS_LOCAL)
         // r14-r31 are locals of the recompiled code: the context copies are stale.
         const PPCRegister* regs[] = { &thread->ctx->r3, &thread->ctx->r11 };
         const char* names[] = { "r3", "r11" };
@@ -218,8 +222,13 @@ LONG WINAPI OnWatchHit(EXCEPTION_POINTERS* info)
         if (t && t->ctx)
         {
             const PPCContext& g = *t->ctx;
+#ifdef PPC_CONFIG_NON_ARGUMENT_AS_LOCAL // r11 and r12 are locals of the recompiled code
+            Log("watchpoint:   r3 %08X r4 %08X r5 %08X r6 %08X r7 %08X r8 %08X r9 %08X r10 %08X", g.r3.u32, g.r4.u32, g.r5.u32,
+                g.r6.u32, g.r7.u32, g.r8.u32, g.r9.u32, g.r10.u32);
+#else
             Log("watchpoint:   r3 %08X r4 %08X r5 %08X r6 %08X r7 %08X r8 %08X r9 %08X r10 %08X r11 %08X r12 %08X", g.r3.u32, g.r4.u32, g.r5.u32,
                 g.r6.u32, g.r7.u32, g.r8.u32, g.r9.u32, g.r10.u32, g.r11.u32, g.r12.u32);
+#endif
 #ifdef PPC_CONFIG_NON_VOLATILE_AS_LOCAL
             Log("watchpoint:   (r24-r31 not shown: locals of the recompiled code) lr %08llX", g.lr);
             if (false)
