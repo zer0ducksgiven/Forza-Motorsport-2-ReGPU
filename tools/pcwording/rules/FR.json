@@ -1,0 +1,23 @@
+[
+  ["Aucun périphérique de stockage n'est connecté à la console Xbox 360.\nVeuillez en connecter un et réessayer.", "Aucun disque de sauvegarde sur ce PC.\nVeuillez vérifier votre disque et réessayer."],
+  ["Aucun périphérique de stockage n'est connecté à la Xbox 360.\nVeuillez en connecter un et réessayer.", "Aucun disque de sauvegarde sur ce PC.\nVeuillez vérifier votre disque et réessayer."],
+  ["sur le disque dur Xbox 360 ou la carte mémoire Xbox 360", "sur le disque de votre PC"],
+  ["d'au moins une des consoles vers la version la plus récente de Xbox LIVE", "d'au moins un des PC vers la version la plus récente"],
+  ["Connectez jusqu'à huit consoles Xbox 360 via un réseau ou un hub.", "Connectez jusqu'à huit PC via un réseau local."],
+  ["Connectez plusieurs consoles Xbox 360", "Connectez plusieurs PC"],
+  ["Ne pas éteindre votre console Xbox 360.", "Ne pas éteindre votre PC."],
+  ["votre console Xbox 360 de manière à ce qu'elle refuse", "votre PC de manière à ce qu'il refuse"],
+  ["paramétrer votre console Xbox 360 pour", "paramétrer votre PC pour"],
+  ["par cette console Xbox 360", "par ce PC"],
+  ["quelle console Xbox 360 est", "quel PC est"],
+  ["sur cette console Xbox 360.", "sur ce PC."],
+  ["sur cette Xbox 360.", "sur ce PC."],
+  ["Cette console ne dispose pas", "Ce PC ne dispose pas"],
+  ["Vous devez disposer d'un abonnement Xbox LIVE Gold pour pouvoir utiliser cette fonction. Pour plus d'informations, consultez www.xbox.com.", "Vous devez disposer d'un compte FM2 Live pour utiliser cette fonction. Connectez-vous dans les Paramètres du launcher."],
+  ["Un abonnement Xbox LIVE Gold est", "Un compte FM2 Live est"],
+  ["Connectez-vous à Xbox LIVE et redémarrez le jeu afin de télécharger la mise à jour du titre.", "Mettez à jour le jeu depuis l'onglet Mises à jour du launcher."],
+  ["Partie en liaison multiconsole", "Partie en LAN"],
+  ["en liaison multiconsole", "en LAN"],
+  ["Liaison multiconsole", "LAN"],
+  ["Xbox LIVE", "FM2 Live"]
+]

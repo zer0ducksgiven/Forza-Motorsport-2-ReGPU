@@ -1,0 +1,21 @@
+[
+  ["There is no memory device attached to the Xbox 360 console.\nPlease attach one and try again.", "There is no drive to save to on this PC.\nPlease check your drive and try again."],
+  ["There is no memory device attached to the Xbox 360.\nPlease attach one and try again.", "There is no drive to save to on this PC.\nPlease check your drive and try again."],
+  ["on the Xbox 360 Hard Drive or Xbox 360 Memory Unit", "on your PC's drive"],
+  ["Please go to the Xbox Dashboard and delete", "Please delete"],
+  ["one or both of the Xbox 360 consoles with the latest version from Xbox LIVE", "one or both PCs to the latest version"],
+  ["Connect up to eight Xbox 360 consoles on a network or hub.", "Connect up to eight PCs on a local network."],
+  ["Connect Multiple Xbox 360 consoles", "Connect multiple PCs"],
+  ["your Xbox 360 console", "your PC"],
+  ["this Xbox 360 console", "this PC"],
+  ["which Xbox 360 console", "which PC"],
+  ["on this Xbox 360.", "on this PC."],
+  ["This console is missing", "This PC is missing"],
+  ["enable this console for", "enable this PC for"],
+  ["An Xbox LIVE Gold Membership is required", "An FM2 Live account is required"],
+  ["You need an Xbox LIVE Gold Membership in order to use this feature. For more information see www.xbox.com.", "You need an FM2 Live account to use this feature. Sign in from the launcher's Settings."],
+  ["Xbox Live Gold account required", "FM2 Live account required"],
+  ["Sign in to Xbox LIVE and restart the game to download the title update.", "Update the game from the launcher's Updates tab."],
+  ["Xbox LIVE", "FM2 Live"],
+  ["System Link", "LAN"]
+]
