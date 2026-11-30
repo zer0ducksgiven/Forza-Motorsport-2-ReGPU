@@ -106,6 +106,7 @@ public sealed class Bridge
                     var on = a!.GetValue<bool>();
                     if (on && !CareerMod.Roguelike.IsInstalled) await Task.Run(CareerMod.Roguelike.Install);
                     Dlc.SetEnabled(CareerMod.Roguelike.Id, on);
+                    ForzaPlus2.OffForRogueMode();
                     return State();
                 }
             case "online.ping":

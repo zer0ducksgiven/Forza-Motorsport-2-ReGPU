@@ -331,7 +331,7 @@ function render() {
     const main = el("div", "main")
     main.append(el("div", "title", "Rogue Mode"), el("div", "meta", rg.enabled ? "On: Career plays as Rogue Mode" : "Off: the normal career"))
     const sw = el("button", "switch" + (rg.enabled ? " on" : ""))
-    sw.dataset.tip = rg.enabled ? "On: Career is Rogue Mode. Click for the normal career." : "Off: the normal career. Click to play Rogue Mode (the first time builds it from your game files: a few seconds)."
+    sw.dataset.tip = rg.enabled ? "On: Career is Rogue Mode. Click for the normal career." : "Off: the normal career. Click to play Rogue Mode (the first time builds it from your game files: a few seconds). Turns Forza Plus 2 off: they are NOT compatible."
     sw.disabled = s.checks.running
     sw.onclick = () => guarded(async () => { state = await call("rogue.toggle", !rg.enabled); render() })
     it.append(main, sw)
@@ -344,12 +344,14 @@ function render() {
   $("pfp-install").disabled = s.checks.running
   if (!pf.installed) pl.append(el("div", "empty", "Not installed. Download Project Forza Plus 2, unzip it, then Install and choose its folder."))
   else {
+    // Not compatible with Rogue Mode (report #89): off, and its switch locked, while Rogue Mode is on.
+    const rogueOn = s.rogue.enabled
     const it = el("div", "item" + (pf.enabled ? "" : " off"))
     const main = el("div", "main")
-    main.append(el("div", "title", "Project Forza Plus 2"), el("div", "meta", pf.enabled ? `${pf.mode} Mode${pf.harderAi ? ", harder AI" : ""}` : "Off: the original game"))
+    main.append(el("div", "title", "Project Forza Plus 2"), el("div", "meta", rogueOn ? "Off: NOT compatible with Rogue Mode" : pf.enabled ? `${pf.mode} Mode${pf.harderAi ? ", harder AI" : ""}` : "Off: the original game"))
     const sw = el("button", "switch" + (pf.enabled ? " on" : ""))
-    sw.dataset.tip = pf.enabled ? "On: the game starts with Forza Plus 2. Click for the original game." : "Off: the original game. Click to play Forza Plus 2."
-    sw.disabled = s.checks.running
+    sw.dataset.tip = rogueOn ? "Forza Plus 2 is NOT compatible with Rogue Mode. Turn Rogue Mode off to use it." : pf.enabled ? "On: the game starts with Forza Plus 2. Click for the original game." : "Off: the original game. Click to play Forza Plus 2."
+    sw.disabled = s.checks.running || rogueOn
     sw.onclick = () => guarded(async () => { state = await call("pfp.toggle", !pf.enabled); render() })
     it.append(main, sw)
     pl.append(it)

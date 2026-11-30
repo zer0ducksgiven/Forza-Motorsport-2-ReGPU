@@ -200,6 +200,7 @@ textarea { resize: vertical; min-height: 120px; }
 .dialog p { color: var(--muted); }
 #confirm { z-index: 20; }
 .hint.note { font-style: italic; border-left: 2px solid var(--warn); padding-left: 8px; }
+.hint.warn { color: var(--warn); font-weight: 600; border-left: 2px solid var(--warn); padding-left: 8px; }
 .photos { border-color: var(--ok); color: #b6f0c8; }
 .photos:hover:not(:disabled) { background: var(--ok); border-color: var(--ok); color: #0b1a10; }
 .prof-dialog { width: 400px; }

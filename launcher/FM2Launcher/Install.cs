@@ -357,6 +357,7 @@ public static class Game
         CopyMissing(Path.Combine(Paths.Root, "dlc"), Paths.Dlc, Paths.DlcDisabled);
         Dlc.UnpackLoose();
         CareerMod.RandomEvents.Rotate();
+        ForzaPlus2.OffForRogueMode();
         Directory.CreateDirectory(Path.Combine(Paths.Root, "out"));
         var log = Path.Combine(Paths.Root, "out", "play.log");
         var psi = Platform.Linux ? LinuxStart(log) : new ProcessStartInfo("cmd.exe", $"/c \"\"{Paths.Exe}\" > \"{log}\" 2>&1\"")

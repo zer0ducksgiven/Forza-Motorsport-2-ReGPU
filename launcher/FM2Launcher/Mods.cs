@@ -78,8 +78,20 @@ public static class ForzaPlus2
     public static void SetEnabled(bool enabled)
     {
         if (Game.Running) throw new InvalidOperationException("Close the game first.");
+        if (enabled && CareerMod.Roguelike.IsEnabled)
+            throw new InvalidOperationException("Forza Plus 2 isn't compatible with Rogue Mode: turn Rogue Mode off first.");
         if (enabled && Directory.Exists(Off) && !Directory.Exists(On)) Directory.Move(Off, On);
         if (!enabled && Directory.Exists(On) && !Directory.Exists(Off)) Directory.Move(On, Off);
+    }
+
+    /// <summary>
+    /// Forza Plus 2 is not compatible with Rogue Mode (report #89: its cars and classes left the run's starter cars
+    /// ineligible, "no cars eligible in your garage"), so Rogue Mode switches it off: when Rogue Mode is turned on,
+    /// and before each start for an install that already had both on.
+    /// </summary>
+    public static void OffForRogueMode()
+    {
+        if (CareerMod.Roguelike.IsEnabled && Directory.Exists(On)) SetEnabled(false);
     }
 
     public static void Remove()
