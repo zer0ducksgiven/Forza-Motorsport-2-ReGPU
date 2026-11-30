@@ -815,6 +815,8 @@ double g_pipelineMs = 0; // FM2_PERF: time spent creating pipeline states this s
 uint32_t g_pipelinesCreated = 0;
 uint32_t g_skippedPipeline = 0;
 const char* g_waitWhat = "?";
+struct CompiledShader;
+const CompiledShader* g_waitShaders[2] = {}; // the draw's shaders while g_waitWhat is "shader" (the hang report)
 // The current draw samples the full-screen image the title resolved this frame (the
 // post-processing composite): its flat geometry is a screen layer, not HUD (see vwide.w).
 thread_local bool g_drawSamplesResolve = false;
@@ -4223,21 +4225,26 @@ struct ShaderCompiler
     {
         if (cs.state.load(std::memory_order_relaxed) != CompiledShader::Pending || !waiting.load(std::memory_order_relaxed))
             return;
-        std::lock_guard lock(mutex);
         bool found = false;
-        if (parked.erase(&cs))
-            found = true;
-        else if (auto it = std::find(background.begin(), background.end(), &cs); it != background.end())
         {
-            background.erase(it);
-            found = true;
+            std::lock_guard lock(mutex);
+            if (parked.erase(&cs))
+                found = true;
+            else if (auto it = std::find(background.begin(), background.end(), &cs); it != background.end())
+            {
+                background.erase(it);
+                found = true;
+            }
+            if (found)
+            {
+                waiting--;
+                jobs++;
+                queue.push_front(const_cast<CompiledShader*>(&cs));
+            }
         }
+        // A worker may be asleep (nothing was queued): a promoted parked shader sat in the queue, report #92.
         if (found)
-        {
-            waiting--;
-            jobs++;
-            queue.push_front(const_cast<CompiledShader*>(&cs));
-        }
+            cv.notify_one();
     }
 
     void Run()
@@ -4525,12 +4532,23 @@ inline RecentShader& RecentShaderSlot(uint64_t hash) { return t_recentShaders[si
 // Shaders are never removed: each thread remembers the ones it looked up (no lock per draw).
 const CompiledShader& GetShader(uint64_t hash, const std::vector<uint32_t>& codeBE, bool pixel, bool background = false)
 {
+    // A shader this thread already looked up as a background one (DrainScan, on the command processor) may be parked:
+    // a draw that needs it moves it to the compile queue, as GetShaderLocked does. Without this the race waited 180 s
+    // on a parked shader nothing compiled, on the loading screen with the race's sound playing (report #92: only a
+    // shader not in the cache, there because low performance mode keys its shaders apart).
+    // FM2_SHADER_MEMO_NO_PROMOTE (a live switch): as before.
+    static LiveSwitch noPromote("FM2_SHADER_MEMO_NO_PROMOTE");
+    const auto found = [&](const CompiledShader& cs) -> const CompiledShader& {
+        if (!background && cs.state.load(std::memory_order_relaxed) == CompiledShader::Pending && !noPromote)
+            g_compiler.Promote(cs);
+        return cs;
+    };
     RecentShader& hot = RecentShaderSlot(hash);
     const bool useRecent = !g_sw_FM2_SHADER_MAP_ONLY;
     if (useRecent && hot.cs && hot.hash == hash)
     {
         MemoStat(t_memoStats.shaderHit);
-        return *hot.cs;
+        return found(*hot.cs);
     }
     MemoStat(t_memoStats.shaderMiss);
     thread_local std::unordered_map<uint64_t, const CompiledShader*> known;
@@ -4538,7 +4556,7 @@ const CompiledShader& GetShader(uint64_t hash, const std::vector<uint32_t>& code
     {
         if (useRecent)
             hot = { hash, it->second };
-        return *it->second;
+        return found(*it->second);
     }
     std::lock_guard shaderLock(g_shaderMutex);
     const CompiledShader& cs = GetShaderLocked(hash, codeBE, pixel, background);
@@ -4917,6 +4935,14 @@ const CompiledShader& GetShaderLocked(uint64_t hash, const std::vector<uint32_t>
     static LiveSwitch shaderKeys("FM2_SHADER_KEYS"); // for tools/shader_seed.py
     if (shaderKeys)
         Log("shader key: %s %016llx %016llx", pixel ? "ps" : "vs", (unsigned long long)hash, (unsigned long long)cs.cacheKey);
+    // Test (report #92, with DrawImpl's half): FM2_TEST_SCAN_FIRST=1 treats background finds once the game runs as
+    // not in the cache, so they are parked and compile only when a draw promotes them.
+    static const bool scanFirst = getenv("FM2_TEST_SCAN_FIRST") != nullptr;
+    if (scanFirst && background && g_compiler.park.load())
+    {
+        g_compiler.Push(&cs, background);
+        return cs;
+    }
     if (auto b = g_bytecode.find(cs.cacheKey); b != g_bytecode.end())
     {
         cs.code = b->second;
@@ -5849,7 +5875,7 @@ std::shared_ptr<PipelineEntry> EnsurePipeline(const CompiledShader& vs, const Co
         if (ms > 30.0 && getenv("FM2_PERF"))
             Log("perf: pipeline %016llx/%016llx took %.1f ms to create (background)", (unsigned long long)key.vs, (unsigned long long)key.ps, ms);
         if (FAILED(hr))
-            Log("renderer: pipeline %016llx/%016llx failed", (unsigned long long)key.vs, (unsigned long long)key.ps);
+            Log("renderer: pipeline %016llx/%016llx failed (%08X)", (unsigned long long)key.vs, (unsigned long long)key.ps, unsigned(hr));
         (hit ? g_stats.pipelinesLoaded : g_stats.pipelinesBuilt)++;
         entry->state.store(FAILED(hr) ? 2 : 1, std::memory_order_release);
         g_stats.End(!hit);
@@ -9514,6 +9540,15 @@ void WaitHoldingImpl(const std::function<bool()>& done)
                 background = int(g_compiler.background.size());
                 parked = int(g_compiler.parked.size());
             }
+            if (!strcmp(g_waitWhat, "shader"))
+                for (const CompiledShader* w : g_waitShaders)
+                    if (w)
+                    {
+                        std::lock_guard lock(g_compiler.mutex);
+                        const auto in = [&](const std::deque<CompiledShader*>& q) { return std::find(q.begin(), q.end(), w) != q.end(); };
+                        Log("hang: %s %016llx state %d, %s", w->pixel ? "ps" : "vs", (unsigned long long)w->hash, int(w->state.load()),
+                            g_compiler.parked.count(w) ? "parked" : in(g_compiler.background) ? "in the background queue" : in(g_compiler.queue) ? "queued" : "in no queue");
+                    }
             Log("hang: waiting %.0f s on %s: done %d, lookahead pending %d (%zu items), compile jobs %d (queued %d, background %d, parked %d), "
                 "pipeline builds in flight %d",
                 std::chrono::duration<double>(now - start).count(), g_waitWhat, int(done()), int(lookPending), g_look.size(),
@@ -11260,6 +11295,15 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         PsAlias() : real(C().psHash), realVs(C().vsHash) { C().psHash = PsEditAlias(real); C().vsHash = PsEditAlias(realVs); }
         ~PsAlias() { C().psHash = real; C().vsHash = realVs; }
     } psAlias;
+    // Test (report #92): FM2_TEST_SCAN_FIRST=1 has this thread meet each shader as a scan find first (and, in
+    // GetShaderLocked, as one not in the cache, so it is parked), as when DrainScan wins the race against a loading
+    // race's first draw. It hung every time before the fix (once in 13 runs without the switch: timing).
+    static const bool scanFirst = getenv("FM2_TEST_SCAN_FIRST") != nullptr;
+    if (scanFirst && g_compiler.park.load())
+    {
+        GetShader(C().vsHash, *C().vsCode, false, true);
+        GetShader(C().psHash, *C().psCode, true, true);
+    }
     const CompiledShader& vs = GetShader(C().vsHash, *C().vsCode, false);
     if (g_drawStats.load(std::memory_order_relaxed) == 2) // the debug server's drawstats: every draw of a frame
     {
@@ -11278,6 +11322,11 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     }
     g_waitWhat = "shader";
     g_waitBlend = gpureg::Get(RB_BLENDCONTROL0);
+    if (shadersPending)
+    {
+        g_waitShaders[0] = &vs;
+        g_waitShaders[1] = &ps;
+    }
     if (!asyncShaders)
         WaitHoldingImpl([&] {
             return vs.state.load(std::memory_order_acquire) != CompiledShader::Pending && ps.state.load(std::memory_order_acquire) != CompiledShader::Pending;
