@@ -13,6 +13,8 @@ Only listens on 127.0.0.1. Every call takes ?game=fm2|pgr4 (fm2 if left out). Th
   POST /api/log/delete {"path": "logs/..."}
 
 Logs with nothing in them (reports.is_empty) are deleted from the repo in the background as the log list loads.
+Logs are cached on disk once read (reports.CACHE_DIR), and background reads stop while the account's API limit is
+near (reports.RESERVE): opening the desk must not use up the hour the report Workers and releases share.
 """
 import json
 import os
@@ -33,20 +35,25 @@ _stats = {g: {'at': 0, 'data': None} for g in reports.GAMES}
 _checked = {g: set() for g in reports.GAMES}
 _empty = {g: set() for g in reports.GAMES}
 _purge_lock = {g: threading.Lock() for g in reports.GAMES}
+# A log bigger than this has words in it: only smaller ones are read for the empty check (GitHub's tree gives sizes),
+# so opening the desk doesn't download every log in the repo
+EMPTY_MAX = 4096
+# Logs read per install to find its hardware: an install that never got the game running has none in any of them
+HARDWARE_TRIES = 3
 
 
 def purge_empty(game, all_logs):
-    """Reads each log not yet checked and deletes the empty ones. Runs in the background."""
+    """Reads each small log not yet checked and deletes the empty ones. Runs in the background."""
     if not _purge_lock[game].acquire(blocking=False):
         return
     reports.use(game)
     checked, empty_logs = _checked[game], _empty[game]
     try:
-        todo = [l for l in all_logs if l['path'] not in checked]
+        todo = [l for l in all_logs if l['path'] not in checked and l.get('size', 0) <= EMPTY_MAX]
         def check(l):
             reports.use(game)
             try:
-                empty = reports.is_empty(reports.log_text(l['path']))
+                empty = reports.is_empty(reports.log_text(l['path'], bulk=True))
             except reports.GhError:
                 return
             checked.add(l['path'])
@@ -89,17 +96,22 @@ def stats():
         versions = {}
     def summary(install_logs):
         reports.use(game)
-        for l in install_logs:
-            s = reports.log_summary(reports.log_text(l['path']))
+        try:
+            return hardware(install_logs)
+        except reports.GhError:
+            return None  # not read yet (the API limit): left out until a later refresh
+    def hardware(install_logs):
+        for l in install_logs[:HARDWARE_TRIES]:
+            s = reports.log_summary(reports.log_text(l['path'], bulk=True))
             if s['gpu'] or s['os']:
                 return {'install': l['install'], 'date': l['date'], 'path': l['path'], 'gpu': s['gpu'], 'cpu': s['cpu'], 'os': s['os'],
                         'wine': s['wine'], 'version': s['version'] or versions.get(l['id'], ''), 'zeroCopy': s['zeroCopy'], 'fps': s['fps']['median'],
                         'settings': s['settings'], 'errors': len(s['errors'])}
-        text = reports.log_text(install_logs[0]['path'])
+        text = reports.log_text(install_logs[0]['path'], bulk=True)
         fatal = next((line[line.find(']') + 1:].strip() for line in text.splitlines() if 'FATAL' in line), '')
         return {'install': install_logs[0]['install'], 'noHardware': True, 'reason': 'title update missing' if 'title update' in fatal else 'other'}
     with ThreadPoolExecutor(8) as pool:
-        results = list(pool.map(summary, per_install.values()))
+        results = [r for r in pool.map(summary, per_install.values()) if r]
     old = {r['install'] for r in results if too_old(r.get('version'))}
     data = {'logs': sum(l['install'] not in old for l in all_logs), 'old': old,
             'installs': [r for r in results if not r.get('noHardware') and r['install'] not in old],

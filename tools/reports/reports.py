@@ -24,6 +24,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import screen as screener  # noqa: E402
@@ -81,13 +82,48 @@ def gh(path, method='GET', body=None, raw=False, repo=None, full=False):
         cmd += ['-H', 'Accept: application/vnd.github.full+json']
     if body is not None:
         cmd += ['--input', '-']
+    global _limited_until
+    if time.time() < _limited_until:
+        raise GhError(LIMITED)
     # No console window per call when the desk runs windowless (desk_window.pyw under pythonw).
     p = subprocess.run(cmd, input=json.dumps(body).encode() if body is not None else None, capture_output=True,
                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    with _room_lock:
+        _room['left'] -= 1
     if p.returncode != 0:
-        raise GhError((p.stderr or p.stdout).decode('utf-8', 'replace').strip()[:400])
+        err = (p.stderr or p.stdout).decode('utf-8', 'replace').strip()[:400]
+        if 'rate limit' in err.lower():
+            _limited_until = time.time() + 300  # don't keep asking: every refused call still counts
+            raise GhError(LIMITED)
+        raise GhError(err)
     out = p.stdout.decode('utf-8', 'replace')
     return out if raw else (json.loads(out) if out.strip() else None)
+
+
+# The account's API limit (5,000 calls an hour) is shared by everything signed in as it: the report Workers that file
+# players' logs, gh, releases. Work that reads logs in bulk (the empty-log purge, hardware stats) stops while fewer than
+# RESERVE calls are left, so it can never use up the hour on its own.
+RESERVE = 3000
+LIMITED = "GitHub's API limit for this account is used up: try again in a while."
+_limited_until = 0.0
+_room = {'left': 0, 'at': 0.0}
+_room_lock = threading.Lock()
+
+
+def api_room():
+    """Calls left this hour: GitHub's count (/rate_limit costs nothing), re-read every 30 s, counted down between."""
+    with _room_lock:
+        if time.time() - _room['at'] < 30:
+            return _room['left']
+    try:
+        p = subprocess.run(['gh', 'api', '/rate_limit', '-q', '.resources.core.remaining'], capture_output=True,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        left = int(p.stdout.strip())
+    except ValueError:
+        left = 0
+    with _room_lock:
+        _room.update(left=left, at=time.time())
+    return left
 
 
 def gh_pages(path, repo=None, full=False):
@@ -295,6 +331,10 @@ def delete_log(path, sha=None):
     gh(f'contents/{path}', 'DELETE', {'message': f'Delete {path}', 'sha': sha})
     with _cache_lock:
         _log_cache.pop((issue_repos()['reports'], path), None)
+    try:
+        os.remove(_cache_file(path))
+    except OSError:
+        pass
 
 
 # Words on a line: an unreadable upload has none. The launcher's setup test lines don't count.
@@ -308,15 +348,49 @@ def is_empty(text):
     return not any(WORDS.search(l) and not SETUP_TEST.search(l) for l in text.splitlines())
 
 
-def log_text(path):
+# Logs never change once stored, so each is fetched once per PC, not once per desk run (there are thousands)
+CACHE_DIR = os.path.join(os.environ.get('LOCALAPPDATA') or os.path.expanduser('~'), 'FM2ReportsDesk', 'logs')
+
+
+def _cache_file(path):
+    return os.path.join(CACHE_DIR, issue_repos()['reports'].replace('/', '_'), *path.split('/'))
+
+
+def log_cached(path):
+    key = (issue_repos()['reports'], path)
+    with _cache_lock:
+        if key in _log_cache:
+            return _log_cache[key]
+    try:
+        with open(_cache_file(path), encoding='utf-8', newline='') as f:
+            text = f.read()
+    except OSError:
+        return None
+    with _cache_lock:
+        _log_cache[key] = text
+    return text
+
+
+def log_text(path, bulk=False):
+    """A log's text. bulk: one of many reads done in the background, refused while the API limit is near (api_room)."""
     if not LOG_NAME.match(path):
         raise GhError('Not a log path.')
-    with _cache_lock:
-        if (issue_repos()['reports'], path) in _log_cache:
-            return _log_cache[(issue_repos()['reports'], path)]
+    text = log_cached(path)
+    if text is not None:
+        return text
+    if bulk and api_room() < RESERVE:
+        raise GhError(f'Left for later: fewer than {RESERVE} GitHub API calls left this hour.')
     text = gh(f'contents/{path}', raw=True)
     with _cache_lock:
-        _log_cache[(issue_repos()['reports'], path)] = text  # logs never change once stored
+        _log_cache[(issue_repos()['reports'], path)] = text
+    try:
+        f = _cache_file(path)
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        with open(f + '.tmp', 'w', encoding='utf-8', newline='') as out:
+            out.write(text)
+        os.replace(f + '.tmp', f)
+    except OSError:
+        pass
     return text
 
 
@@ -459,9 +533,13 @@ def main(argv):
         for l in all_logs:
             installs.setdefault(l['install'], l)  # newest per install
         gpus, oses, zc = Counter(), Counter(), Counter()
-        withheld = 0
+        withheld = unread = 0
         for l in installs.values():
-            text = log_text(l['path'])
+            try:
+                text = log_text(l['path'], bulk=True)
+            except GhError:
+                unread += 1
+                continue
             if screening and screener.screen_log(text)['verdict'] != 'safe':
                 withheld += 1
                 continue
@@ -469,7 +547,8 @@ def main(argv):
             gpus[s['gpu'] or '?'] += 1
             oses[s['os'] or '?'] += 1
             zc[str(s['zeroCopy'])] += 1
-        print(f'{len(all_logs)} logs from {len(installs)} installs' + (f' ({withheld} withheld by the screener)' if withheld else '') + '\n')
+        print(f'{len(all_logs)} logs from {len(installs)} installs' + (f' ({withheld} withheld by the screener)' if withheld else '')
+              + (f' ({unread} not read yet, to spare the GitHub API limit: run it again later)' if unread else '') + '\n')
         for title, c in (('GPU', gpus), ('OS', oses), ('zero-copy', zc)):
             print(title)
             for k, v in c.most_common():
@@ -482,7 +561,12 @@ def main(argv):
             v = screen_issue(i)
             print(f"#{i['number']:<4} {v['verdict']:<6} {v['reason'][:100]}")
         for l in logs():
-            v = screener.screen_log(log_text(l['path']))
+            try:
+                text = log_text(l['path'], bulk=True)
+            except GhError as e:
+                print(f"{l['path']}  stopped: {e}")
+                break
+            v = screener.screen_log(text)
             print(f"{l['path']}  {v['verdict']:<6} {v['reason'][:80]}")
     elif cmd == 'label':
         n, name = int(args[0]), args[1]
