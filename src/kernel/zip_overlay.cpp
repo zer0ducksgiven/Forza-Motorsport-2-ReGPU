@@ -3,6 +3,7 @@
 // with overrides, a patched copy is built in Documents\fm2\cache\overlay (again when its inputs change) and
 // that copy is opened instead. Overrides come from two places:
 //   - built in (below): the main menu's X is Quit, with the game's own confirm pop-up
+//   - built in: Custom Race in the Arcade menu (hooks/custom_race.cpp)
 //   - mods: Documents\fm2\mods\<mod>\<zip path>\<member path>, e.g.
 //       mods\MyMod\game\media\ui.zip\Flows\Forza.xml       (a file of the disc's ui.zip)
 //       mods\MyMod\update\media.zip\UI\Flows\Options.xml   (a file of the title update's media.zip)
@@ -24,6 +25,7 @@
 #include <string>
 #include <vector>
 
+#include "hooks/custom_race.h"
 #include "kernel/runtime.h"
 #include "kernel/vfs.h"
 #include "log.h"
@@ -660,6 +662,7 @@ bool ScaleCarSound(const std::string& zip, std::vector<uint8_t>& data)
 // ("media/ui.zip"), `member` the member's lowercase name.
 bool BuiltIn(const std::string& zip, const std::string& member, std::vector<uint8_t>& data)
 {
+    const bool customRace = CustomRacePatch(zip, member, data); // hooks/custom_race.cpp
     if (zip == kHarmonicZip)
         return ScaleCarSound(zip, data);
     if (zip.size() >= 9 && zip.compare(zip.size() - 9, 9, "media.zip") == 0)
@@ -673,7 +676,7 @@ bool BuiltIn(const std::string& zip, const std::string& member, std::vector<uint
         }
         bool changed = false;
         if (member.rfind("stringtables/", 0) == 0 && member.find('/', 13) != std::string::npos)
-            changed = PcWording(data, member.substr(13, member.find('/', 13) - 13), member);
+            changed = PcWording(data, member.substr(13, member.find('/', 13) - 13), member) || customRace;
         if (member.rfind("stringtables/", 0) == 0 && member.find("/loadnewprofile_flow.str") != std::string::npos)
         {
             const std::string lang = member.substr(13, member.find('/', 13) - 13);
@@ -681,15 +684,15 @@ bool BuiltIn(const std::string& zip, const std::string& member, std::vector<uint
                 if (lang == w.table)
                     changed |= PatchTable(data, w.marketplace, w.quit);
         }
-        return changed;
+        return changed || customRace;
     }
     if (zip.rfind("media/stringtables/", 0) == 0 && zip.size() > 23 && zip.compare(zip.size() - 4, 4, ".zip") == 0)
-        return PcWording(data, zip.substr(19, zip.size() - 23), member);
+        return PcWording(data, zip.substr(19, zip.size() - 23), member) || customRace;
     if (zip == "media/ui.zip" && member == "flows/forza.xml")
         return PatchForzaFlow(data);
     if (RaceNowNoCountdown() && (member == "flows/exhibitioncircuitrace.xml" || member == "ui/flows/exhibitioncircuitrace.xml"))
         return PatchRaceFlowCountdown(data);
-    return false;
+    return customRace;
 }
 
 // ---- mods ------------------------------------------------------------------------------------------------
@@ -881,12 +884,16 @@ bool Rewrite(const std::string& zipName, const std::vector<uint8_t>& zip, const 
     // Members to inflate and change: by name, from one pass over the archive.
     std::map<std::string, std::vector<uint8_t>> inflated;
     std::vector<uint8_t> graphicsScene;
+    std::vector<CustomRaceFile> added;
     ForEachZipMember(zip, "", [&](const std::string& n, const std::vector<uint8_t>& d) {
         std::vector<uint8_t> copy = d;
         const std::string l = Lower(n);
         if (zipName == "media/ui.zip" && l == "scenes/p_scenes/p_opt/p_opt_hudoptions.xgf")
             graphicsScene = d;
-        if (modByMember.count(l) || BuiltIn(zipName, l, copy))
+        const bool builtIn = BuiltIn(zipName, l, copy);
+        if (CustomRaceFile file = CustomRaceAdded(zipName, l, copy); !file.member.empty())
+            added.push_back(std::move(file));
+        if (modByMember.count(l) || builtIn)
             inflated.emplace(l, std::move(copy));
     });
     const uint32_t count = U16(&zip[eocd + 10]), cdOffset = U32(&zip[eocd + 16]);
@@ -940,6 +947,12 @@ bool Rewrite(const std::string& zipName, const std::vector<uint8_t>& zip, const 
         w.Stored("Flows/RaceNow.xml", std::vector<uint8_t>(flow.begin(), flow.end()));
         changed++;
     }
+    for (const CustomRaceFile& file : added)
+        if (!modByMember.count(Lower(file.member)))
+        {
+            w.Stored(file.member, file.data);
+            changed++;
+        }
     for (const auto& [l, m] : modByMember) // new files from mods
     {
         std::ifstream in(m->file, std::ios::binary);
@@ -954,7 +967,7 @@ bool Rewrite(const std::string& zipName, const std::vector<uint8_t>& zip, const 
 std::string Stamp(const fs::path& zip, const std::vector<ModFile>& mods)
 {
     std::error_code ec;
-    std::string s = "overlay 12 " + std::to_string(fs::file_size(zip, ec)) + " " + std::to_string(fs::last_write_time(zip, ec).time_since_epoch().count()) +
+    std::string s = "overlay 20 " + std::to_string(fs::file_size(zip, ec)) + " " + std::to_string(fs::last_write_time(zip, ec).time_since_epoch().count()) +
                     " exhaust " + std::to_string(ExhaustScale()) + " words " + std::to_string(kPcWordingHash);
     for (const ModFile& m : mods)
         s += "\n" + m.file.string() + " " + std::to_string(fs::file_size(m.file, ec)) + " " + std::to_string(fs::last_write_time(m.file, ec).time_since_epoch().count());

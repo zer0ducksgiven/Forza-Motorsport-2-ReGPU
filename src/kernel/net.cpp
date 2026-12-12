@@ -32,6 +32,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "hooks/custom_race.h"
 #include "kernel/imports.h"
 #include "kernel/sessions.h"
 #include "kernel/websocket.h"
@@ -461,6 +462,8 @@ public:
             Deliver(kSelfVip, sourcePort, port, data, size);
             return 0;
         }
+        if (CustomRaceOn()) // its lobby is for this PC only
+            return 0;
         if (vip == kBroadcast || (vip & 0xFF) == 0xFF)
         {
             if (!live_)
@@ -1297,6 +1300,8 @@ uint64_t Receive(PPCContext& ctx, uint32_t from, uint32_t fromLen)
     Datagram d;
     if (const uint32_t error = VNet::Get().ReceiveFrom(ctx.r4.u32, d))
         return Fail(error);
+    if (CustomRaceOn() && d.vip != kSelfVip) // its lobby is for this PC only: nobody finds or joins it
+        return Fail(kWsaEWouldBlock);
     const size_t n = std::min<size_t>(d.data.size(), ctx.r6.u32);
     memcpy(GuestPtr(ctx.r5.u32), d.data.data(), n);
     if (from)

@@ -9,6 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "hooks/custom_race.h"
 #include "kernel/imports.h"
 #include "log.h"
 #include "memory.h"
@@ -30,7 +31,7 @@ PPC_FUNC(sub_824B91F0)
     {
         const uint32_t str = __builtin_bswap32(*GuestPtr<uint32_t>(top - 16));
         const uint32_t len = __builtin_bswap32(*GuestPtr<uint32_t>(str + 12));
-        if (!GraphicsMenuCommand(GuestPtr<const char>(str + 16), len))
+        if (!GraphicsMenuCommand(GuestPtr<const char>(str + 16), len) && !CustomRaceCommand(GuestPtr<const char>(str + 16), len))
             Log("lua: error %u: %.*s", errcode, int(len < 1024 ? len : 1024), GuestPtr<const char>(str + 16));
     }
     else
