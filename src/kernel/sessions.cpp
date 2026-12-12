@@ -25,6 +25,7 @@
 #include <string>
 
 #include "kernel/imports.h"
+#include "hooks/custom_race.h"
 #include "kernel/leaderboards.h"
 #include "kernel/net.h"
 #include "log.h"
@@ -501,7 +502,10 @@ bool OnlineXgiMessage(uint32_t message, uint32_t buffer, uint32_t size, uint32_t
         return true;
     case 0x000B0025: // XSessionWriteStats
         // { session, flags, XUID, view count, XSESSION_VIEW_PROPERTIES* }
-        LeaderboardsWrite(LoadBE64(buffer + 8), LoadBE32(buffer + 16), LoadBE32(buffer + 20));
+        if (CustomRaceOn()) // against AI drivers under the player's own rules: not for the leaderboards
+            Log("custom race: stats not sent");
+        else
+            LeaderboardsWrite(LoadBE64(buffer + 8), LoadBE32(buffer + 16), LoadBE32(buffer + 20));
         result = X_ERROR_SUCCESS;
         return true;
     case 0x000B001F: // XSessionModifySkill

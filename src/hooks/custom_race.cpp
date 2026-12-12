@@ -14,9 +14,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <filesystem>
 #include <map>
 
 #include "kernel/imports.h"
+#include "kernel/runtime.h"
 #include "log.h"
 #include "settings.h"
 
@@ -595,10 +597,23 @@ bool CustomRaceCommand(const char* text, size_t len)
     return true;
 }
 
+bool RogueModeOn(); // hooks/roguelike.cpp
+
+// Rogue Mode has the game to itself: Custom Race is off with it.
+// Off with Forza Plus 2 too: its race never starts (stuck on the loading screen, or back in the lobby).
+bool CustomRaceEnabled()
+{
+    static const bool forzaPlus = [] {
+        std::error_code ec;
+        return std::filesystem::is_directory(UserDir() / "mods" / "ForzaPlus2", ec);
+    }();
+    return GetSettings().customRace && !RogueModeOn() && !forzaPlus;
+}
+
 bool CustomRacePatch(const std::string& zip, const std::string& member, std::vector<uint8_t>& data)
 {
 #if FM2_TITLE_UPDATE
-    if (!GetSettings().customRace) // off in the launcher: the menus stay as they are
+    if (!CustomRaceEnabled()) // off in the launcher: the menus stay as they are
         return false;
     if (zip == "media/ui.zip")
     {
@@ -645,7 +660,7 @@ bool CustomRacePatch(const std::string& zip, const std::string& member, std::vec
 CustomRaceFile CustomRaceAdded(const std::string& zip, const std::string& member, const std::vector<uint8_t>& data)
 {
 #if FM2_TITLE_UPDATE
-    if (!GetSettings().customRace)
+    if (!CustomRaceEnabled())
         return {};
     if (zip == "media.zip" && member == "ui/flows/multiplayer.xml")
         if (std::vector<uint8_t> flow = CustomRaceFlow(data); !flow.empty())

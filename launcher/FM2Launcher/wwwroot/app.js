@@ -230,6 +230,12 @@ function render() {
   for (const b of $("display").children) b.classList.toggle("on", (b.dataset.full === "1") === set.fullscreen)
   for (const k of ["vsync", "skipIntro", "xboxPrompts", "hideShaderOverlay", "lowPerformance", "vertexArena", "vramUploadRing", "threadPinning", "customRace", "raceMusic", "carSoundMix"]) $(k).classList.toggle("on", !!set[k])
 
+  // Custom Race: off, and its switch locked, while Rogue Mode or Forza Plus 2 is on (as in the game); its own setting is kept.
+  const crOff = s.rogue.enabled ? "Rogue Mode" : s.forzaPlus2.enabled ? "Forza Plus 2" : "", cr = $("customRace")
+  if (crOff) cr.classList.remove("on")
+  cr.disabled = !!crOff
+  $("customRaceSub").textContent = crOff ? `Off while ${crOff} is on` : "Set up your own races against the AI, in Arcade mode"
+
   const lang = o.languages.find((l) => l.id === set.language)
   const aspect = o.aspects.find((a) => a.value === set.aspect)
   $("summary").innerHTML = ""

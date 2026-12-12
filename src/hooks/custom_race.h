@@ -6,6 +6,9 @@
 #include <string>
 #include <vector>
 
+// On in the settings (custom_race) and allowed: not with Rogue Mode or Forza Plus 2.
+bool CustomRaceEnabled();
+
 // True from the Custom Race menus' start to the Arcade menu.
 bool CustomRaceOn();
 // "FM2CUSTOM ..." from the menus' Lua (the luaD_throw hook in lua.cpp); true when it was one.

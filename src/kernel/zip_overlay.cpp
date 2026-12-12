@@ -968,7 +968,7 @@ std::string Stamp(const fs::path& zip, const std::vector<ModFile>& mods)
 {
     std::error_code ec;
     std::string s = "overlay 20 " + std::to_string(fs::file_size(zip, ec)) + " " + std::to_string(fs::last_write_time(zip, ec).time_since_epoch().count()) +
-                    " exhaust " + std::to_string(ExhaustScale()) + " words " + std::to_string(kPcWordingHash) + " custom race " + std::to_string(GetSettings().customRace);
+                    " exhaust " + std::to_string(ExhaustScale()) + " words " + std::to_string(kPcWordingHash) + " custom race " + std::to_string(CustomRaceEnabled());
     for (const ModFile& m : mods)
         s += "\n" + m.file.string() + " " + std::to_string(fs::file_size(m.file, ec)) + " " + std::to_string(fs::last_write_time(m.file, ec).time_since_epoch().count());
     return s;
