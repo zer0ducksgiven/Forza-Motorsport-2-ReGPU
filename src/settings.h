@@ -19,6 +19,7 @@ struct Settings
     bool skipIntro = false;              // straight to the title screen (no legal text or splash videos)
     bool xboxPrompts = false;            // keep the Xbox 360 button icons with a PlayStation pad
     bool hideShaderOverlay = true;       // no shader compiler box in the top left
+    bool customRace = false;             // Custom Race in the Arcade menu (hooks/custom_race.cpp)
     bool raceMusic = false;              // the player's MP3s (Documents\fm2\music) while driving (audio/music.cpp)
     uint32_t musicVolume = 40;           // percent
     // Car sound mix: each car's exhaust and turbo/supercharger loudness in percent of the game's (0-400), as

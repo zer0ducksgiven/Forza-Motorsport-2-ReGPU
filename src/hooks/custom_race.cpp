@@ -18,6 +18,7 @@
 
 #include "kernel/imports.h"
 #include "log.h"
+#include "settings.h"
 
 namespace
 {
@@ -597,6 +598,8 @@ bool CustomRaceCommand(const char* text, size_t len)
 bool CustomRacePatch(const std::string& zip, const std::string& member, std::vector<uint8_t>& data)
 {
 #if FM2_TITLE_UPDATE
+    if (!GetSettings().customRace) // off in the launcher: the menus stay as they are
+        return false;
     if (zip == "media/ui.zip")
     {
         if (member == "flows/arcademenu.xml")
@@ -642,6 +645,8 @@ bool CustomRacePatch(const std::string& zip, const std::string& member, std::vec
 CustomRaceFile CustomRaceAdded(const std::string& zip, const std::string& member, const std::vector<uint8_t>& data)
 {
 #if FM2_TITLE_UPDATE
+    if (!GetSettings().customRace)
+        return {};
     if (zip == "media.zip" && member == "ui/flows/multiplayer.xml")
         if (std::vector<uint8_t> flow = CustomRaceFlow(data); !flow.empty())
             return { "UI/Flows/CustomRace.xml", std::move(flow) };
