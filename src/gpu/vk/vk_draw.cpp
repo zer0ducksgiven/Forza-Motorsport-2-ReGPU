@@ -32,10 +32,33 @@ bool MakeRing(const Context& context, DrawRing& ring, VkDeviceSize size, VkBuffe
     VkMemoryAllocateInfo ai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
     ai.allocationSize = req.size;
     constexpr VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    ai.memoryTypeIndex = FindMemory(context, req.memoryTypeBits, host | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (ai.memoryTypeIndex == UINT32_MAX)
+    // Video memory the CPU writes to directly, when there is plenty: without Resizable BAR it is a 256 MB window that
+    // the rings (about 600 MB, twice with the async present) can't fit in, and the driver needs some of it itself.
+    // System memory otherwise, as the Direct3D 12 renderer's upload heaps (report #95: a black screen on a GTX 750 Ti).
+    constexpr VkDeviceSize kRoomyHeap = 2ull << 30;
+    const uint32_t local = FindMemory(context, req.memoryTypeBits, host | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    bool allocated = false;
+    if (local != UINT32_MAX && HeapSize(context, local) > kRoomyHeap)
+    {
+        ai.memoryTypeIndex = local;
+        allocated = AllocateMemory(context, ai, &ring.memory) == VK_SUCCESS;
+    }
+    if (!allocated)
+    {
         ai.memoryTypeIndex = FindMemory(context, req.memoryTypeBits, host);
-    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(context.device, &ai, nullptr, &ring.memory) != VK_SUCCESS ||
+        // The first host-visible type can be the same small window: prefer one outside video memory.
+        const uint32_t system = FindSystemMemory(context, req.memoryTypeBits, host);
+        if (system != UINT32_MAX)
+            ai.memoryTypeIndex = system;
+        allocated = ai.memoryTypeIndex != UINT32_MAX && AllocateMemory(context, ai, &ring.memory) == VK_SUCCESS;
+        static bool logged = false;
+        if (allocated && !logged)
+            Log("renderer_vk: draw buffers in system memory (no large CPU-visible video memory)");
+        logged = true;
+    }
+    if (!allocated)
+        Log("renderer_vk: no memory for a %llu MB draw buffer", (unsigned long long)(size >> 20));
+    if (!allocated ||
         vkBindBufferMemory(context.device, ring.buffer, ring.memory, 0) != VK_SUCCESS)
         return false;
     if (vkMapMemory(context.device, ring.memory, 0, VK_WHOLE_SIZE, 0, reinterpret_cast<void**>(&ring.cpu)) != VK_SUCCESS)
@@ -147,7 +170,7 @@ void DrawDestroy(Context& context, DrawContext& draw)
         if (ring->buffer)
             vkDestroyBuffer(context.device, ring->buffer, nullptr);
         if (ring->memory)
-            vkFreeMemory(context.device, ring->memory, nullptr);
+            FreeMemory(context, ring->memory);
     }
     if (draw.set0Layout)
         vkDestroyDescriptorSetLayout(context.device, draw.set0Layout, nullptr);

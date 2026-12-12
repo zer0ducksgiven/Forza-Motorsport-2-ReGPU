@@ -2069,11 +2069,8 @@ void FirstBootShaderWait()
         Log("renderer_vk: shader cache complete (%.1f s to check)", seconds);
 }
 
-bool Init()
+bool StartUp()
 {
-    if (g.initialised)
-        return !g.failed;
-    g.initialised = true;
     g.perf = getenv("FM2_PERF") && atoi(getenv("FM2_PERF")) != 0;
     g.perfWindow = std::chrono::steady_clock::now();
     // Echo the environment the renderer actually received. Cold path, one line per run.
@@ -2095,12 +2092,6 @@ bool Init()
     if (!vk::Init(g.context, cacheRoot))
     {
         Log("renderer_vk: no Vulkan device");
-#if defined(_WIN32)
-        if (!getenv("FM2_HEADLESS") && !getenv("FM2_TOUR"))
-            MessageBoxA(nullptr,
-                "Vulkan could not start. Install or update your graphics driver, or select Direct3D 12 in the launcher. See out\\play.log for details.",
-                "Forza Motorsport 2 ReGPU", MB_OK | MB_ICONERROR);
-#endif
         g.failed = true;
         return false;
     }
@@ -2237,6 +2228,25 @@ bool Init()
     VkCommandBufferBeginInfo beginInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(g.cmd, &beginInfo);
     return true;
+}
+
+bool Init()
+{
+    if (g.initialised)
+        return !g.failed;
+    g.initialised = true;
+    if (StartUp())
+        return true;
+    g.failed = true;
+#if defined(_WIN32)
+    // Whatever failed, nothing will be drawn: say so instead of a black screen with sound.
+    if (!getenv("FM2_HEADLESS") && !getenv("FM2_TOUR"))
+        MessageBoxA(nullptr,
+            "The Vulkan renderer could not start on this PC. Close the game and turn off \"Vulkan renderer\" on the launcher's Graphics tab "
+            "(the game then uses Direct3D 12), or update your graphics driver.",
+            "Forza Motorsport 2 ReGPU", MB_OK | MB_ICONERROR);
+#endif
+    return false;
 }
 
 void SubmitAsyncFrame(const State::ResolvedTexture* front)

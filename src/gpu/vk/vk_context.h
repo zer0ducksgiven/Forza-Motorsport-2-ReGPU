@@ -50,6 +50,16 @@ void Shutdown(Context& context);
 size_t SavePipelineCache(Context& context);
 
 uint32_t FindMemory(const Context& context, uint32_t bits, VkMemoryPropertyFlags want);
+// The same outside video memory (no DEVICE_LOCAL); UINT32_MAX where every type is in it (integrated GPUs).
+uint32_t FindSystemMemory(const Context& context, uint32_t bits, VkMemoryPropertyFlags want);
+
+// vkAllocateMemory and vkFreeMemory for everything that can land in video memory. Tests of small cards on a big one:
+// FM2_VK_TEST_BAR_MB limits what is both device-local and host-visible (256 without Resizable BAR), and
+// FM2_VK_TEST_VRAM_MB everything device-local; past the limit an allocation fails as the driver's would.
+VkResult AllocateMemory(const Context& context, const VkMemoryAllocateInfo& info, VkDeviceMemory* memory);
+void FreeMemory(const Context& context, VkDeviceMemory memory);
+// The size of a memory type's heap, with the test limits.
+VkDeviceSize HeapSize(const Context& context, uint32_t type);
 
 // Host-visible, coherent buffer. mapped is kept valid for the buffer's lifetime.
 // extra: additional memory property flags to ask for when the buffer is mapped (e.g. HOST_CACHED for

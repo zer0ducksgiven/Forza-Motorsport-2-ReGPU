@@ -6,7 +6,10 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <algorithm>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace vk
@@ -361,6 +364,85 @@ bool CreateRendererLayout(const Context& context, VkPipelineLayout& layout, VkDe
 
 uint32_t FindMemory(const Context& context, uint32_t bits, VkMemoryPropertyFlags want);
 
+namespace
+{
+VkDeviceSize TestLimit(const char* name)
+{
+    const char* mb = getenv(name);
+    return mb ? VkDeviceSize(strtoull(mb, nullptr, 10)) << 20 : 0;
+}
+struct TestMemory // only used with a limit set
+{
+    const VkDeviceSize barLimit = TestLimit("FM2_VK_TEST_BAR_MB"), vramLimit = TestLimit("FM2_VK_TEST_VRAM_MB");
+    std::mutex mutex;
+    VkDeviceSize bar = 0, vram = 0;
+    std::unordered_map<VkDeviceMemory, std::pair<VkDeviceSize, VkDeviceSize>> sizes; // its part of bar and vram
+};
+TestMemory& GetTestMemory()
+{
+    static TestMemory test;
+    return test;
+}
+VkMemoryPropertyFlags TypeFlags(const Context& context, uint32_t type, VkDeviceSize* heap)
+{
+    VkPhysicalDeviceMemoryProperties memory;
+    vkGetPhysicalDeviceMemoryProperties(context.physical, &memory);
+    if (heap)
+        *heap = memory.memoryHeaps[memory.memoryTypes[type].heapIndex].size;
+    return memory.memoryTypes[type].propertyFlags;
+}
+constexpr VkMemoryPropertyFlags kBar = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+}
+
+VkDeviceSize HeapSize(const Context& context, uint32_t type)
+{
+    VkDeviceSize heap = 0;
+    const VkMemoryPropertyFlags flags = TypeFlags(context, type, &heap);
+    const TestMemory& test = GetTestMemory();
+    if (test.barLimit && (flags & kBar) == kBar)
+        heap = std::min(heap, test.barLimit);
+    if (test.vramLimit && (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+        heap = std::min(heap, test.vramLimit);
+    return heap;
+}
+
+VkResult AllocateMemory(const Context& context, const VkMemoryAllocateInfo& info, VkDeviceMemory* memory)
+{
+    TestMemory& test = GetTestMemory();
+    if (!test.barLimit && !test.vramLimit)
+        return vkAllocateMemory(context.device, &info, nullptr, memory);
+    const VkMemoryPropertyFlags flags = TypeFlags(context, info.memoryTypeIndex, nullptr);
+    const VkDeviceSize bar = (flags & kBar) == kBar ? info.allocationSize : 0;
+    const VkDeviceSize vram = flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT ? info.allocationSize : 0;
+    std::lock_guard lock(test.mutex);
+    if ((test.barLimit && bar && test.bar + bar > test.barLimit) || (test.vramLimit && vram && test.vram + vram > test.vramLimit))
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    const VkResult result = vkAllocateMemory(context.device, &info, nullptr, memory);
+    if (result == VK_SUCCESS)
+    {
+        test.bar += bar;
+        test.vram += vram;
+        test.sizes[*memory] = { bar, vram };
+    }
+    return result;
+}
+
+void FreeMemory(const Context& context, VkDeviceMemory memory)
+{
+    TestMemory& test = GetTestMemory();
+    if (test.barLimit || test.vramLimit)
+    {
+        std::lock_guard lock(test.mutex);
+        if (const auto it = test.sizes.find(memory); it != test.sizes.end())
+        {
+            test.bar -= it->second.first;
+            test.vram -= it->second.second;
+            test.sizes.erase(it);
+        }
+    }
+    vkFreeMemory(context.device, memory, nullptr);
+}
+
 VkBuffer CreateHostImportedBuffer(const Context& context, void* host, VkDeviceSize size)
 {
     if (!context.externalMemoryHost || !vkGetMemoryHostPointerPropertiesEXT)
@@ -435,6 +517,16 @@ uint32_t FindMemory(const Context& context, uint32_t bits, VkMemoryPropertyFlags
     return UINT32_MAX;
 }
 
+uint32_t FindSystemMemory(const Context& context, uint32_t bits, VkMemoryPropertyFlags want)
+{
+    VkPhysicalDeviceMemoryProperties mp;
+    vkGetPhysicalDeviceMemoryProperties(context.physical, &mp);
+    for (uint32_t i = 0; i < mp.memoryTypeCount; i++)
+        if ((bits & (1u << i)) && (mp.memoryTypes[i].propertyFlags & (want | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) == want)
+            return i;
+    return UINT32_MAX;
+}
+
 VkBuffer CreateBuffer(const Context& context, VkDeviceSize size, VkBufferUsageFlags usage, void** mapped, VkMemoryPropertyFlags extra)
 {
     VkBufferCreateInfo bi{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
@@ -457,7 +549,7 @@ VkBuffer CreateBuffer(const Context& context, VkDeviceSize size, VkBufferUsageFl
     if (ai.memoryTypeIndex == UINT32_MAX && !mapped)
         ai.memoryTypeIndex = FindMemory(context, req.memoryTypeBits, 0);
     VkDeviceMemory memory = VK_NULL_HANDLE;
-    if (vkAllocateMemory(context.device, &ai, nullptr, &memory) != VK_SUCCESS ||
+    if (AllocateMemory(context, ai, &memory) != VK_SUCCESS ||
         vkBindBufferMemory(context.device, buffer, memory, 0) != VK_SUCCESS)
     {
         vkDestroyBuffer(context.device, buffer, nullptr);
@@ -523,7 +615,7 @@ bool ImagePoolAllocate(const Context& context, const VkMemoryRequirements& req, 
             VkMemoryAllocateInfo ai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
             ai.allocationSize = kImagePoolBlock;
             ai.memoryTypeIndex = type;
-            if (vkAllocateMemory(context.device, &ai, nullptr, &block.memory) != VK_SUCCESS)
+            if (AllocateMemory(context, ai, &block.memory) != VK_SUCCESS)
                 return false; // the caller falls back to a dedicated allocation
             block.device = context.device;
             block.type = type;
@@ -551,7 +643,7 @@ void ImagePoolShutdown(const Context& context)
     for (ImagePoolBlock& block : g_imageBlocks)
         if (block.device == context.device && block.memory)
         {
-            vkFreeMemory(context.device, block.memory, nullptr);
+            FreeMemory(context, block.memory);
             block = {}; // indices stay valid for other devices' images; a dead block matches no device
         }
     std::erase_if(g_imageFree, [](const ImagePoolFree& range) { return !g_imageBlocks[range.block].memory; });
@@ -595,8 +687,26 @@ Image CreateImage(const Context& context, uint32_t width, uint32_t height, VkFor
     ai.memoryTypeIndex = systemImages ? UINT32_MAX : FindMemory(context, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (ai.memoryTypeIndex == UINT32_MAX)
         ai.memoryTypeIndex = FindMemory(context, req.memoryTypeBits, 0);
-    if ((!ImagePoolAllocate(context, req, ai.memoryTypeIndex, image) &&
-            vkAllocateMemory(context.device, &ai, nullptr, &image.memory) != VK_SUCCESS) ||
+    const auto allocate = [&] {
+        return ImagePoolAllocate(context, req, ai.memoryTypeIndex, image) || AllocateMemory(context, ai, &image.memory) == VK_SUCCESS;
+    };
+    bool allocated = allocate();
+    if (!allocated)
+    {
+        // Video memory is full (2 GB cards): the image goes to system memory, slower but drawn.
+        image.memory = VK_NULL_HANDLE;
+        const uint32_t system = FindSystemMemory(context, req.memoryTypeBits, 0);
+        static uint32_t moved = 0;
+        if (system != UINT32_MAX && system != ai.memoryTypeIndex)
+        {
+            ai.memoryTypeIndex = system;
+            allocated = allocate();
+        }
+        if (++moved <= 5 || moved % 1000 == 0)
+            Log("renderer_vk: video memory full, a %ux%u image %s (%u so far)", width, height,
+                allocated ? "goes to system memory" : "could not be made", moved);
+    }
+    if (!allocated ||
         vkBindImageMemory(context.device, image.image, image.memory, image.poolOffset) != VK_SUCCESS)
     {
         DestroyImage(context, image);
@@ -641,7 +751,7 @@ void DestroyImage(const Context& context, Image& image)
     if (image.poolBlock != UINT32_MAX)
         g_imageFree.push_back({ image.poolBlock, image.poolOffset, image.poolSize });
     else if (image.memory)
-        vkFreeMemory(context.device, image.memory, nullptr);
+        FreeMemory(context, image.memory);
     image = {};
 }
 
