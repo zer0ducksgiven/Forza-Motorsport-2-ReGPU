@@ -872,6 +872,7 @@ double g_logGpuMs = 0;
 uint32_t g_logGpuFrames = 0;
 uint32_t g_logSceneFrames = 0; // frames with a 3D scene of their own (races, replays) since the last "performance:" line
 ID3D12Resource* VertexCacheBeginFrame(); // the vertex arena for t1 this frame, or none (see VertexArena)
+ID3D12Resource* StableGeometryArena(); // the arena for the second table when stable geometry is on (stablegeo), or none
 uint32_t g_waitBlend = 0;
 std::map<std::string, uint64_t> g_created; // FM2_PERF: committed resources created, by kind
 // FM2_PERF: what happened during the current frame, for the slow-frame log.
@@ -3134,8 +3135,17 @@ void BeginFrameIfNeeded()
         }
         else
             g_r.device->CreateShaderResourceView(f.ring.Get(), &raw, Cpu(g_r.srvHeap.Get(), f.descriptorBase + 1, g_r.srvStride));
+        // A second pair for draws whose large vertex buffers are all in the arena (stablegeo): t0 the ring, t1 the arena.
+        f.descriptorsUsed = 2;
+        if (ID3D12Resource* arena = StableGeometryArena())
+        {
+            raw.Buffer.NumElements = UINT((f.ringSize + f.ringTail) / 4);
+            g_r.device->CreateShaderResourceView(f.ring.Get(), &raw, Cpu(g_r.srvHeap.Get(), f.descriptorBase + 2, g_r.srvStride));
+            raw.Buffer.NumElements = UINT(arena->GetDesc().Width / 4);
+            g_r.device->CreateShaderResourceView(arena, &raw, Cpu(g_r.srvHeap.Get(), f.descriptorBase + 3, g_r.srvStride));
+            f.descriptorsUsed = 4;
+        }
     }
-    f.descriptorsUsed = 2;
     EvictBindless();
     EvictTextures();
     ReclaimTextureBlocks();
@@ -3807,19 +3817,22 @@ struct VertexArena
 // Decided at each frame's start (t1 is bound then), so a switch flipped mid-frame waits a frame.
 // With the arena on, vertex and index data aren't read in place even where guest memory is mapped.
 bool g_vertexCacheThisFrame = false;
+namespace stablegeo { void BeginFrame(bool allowed); }
 ID3D12Resource* VertexCacheBeginFrame()
 {
     static LiveSwitch off("FM2_NO_VERTEX_CACHE");
     VertexArena& arena = g_vertexArena;
     g_vertexCacheThisFrame = false;
     static const bool arenaSetting = GetSettings().vertexArena; // (read once: the options screen's change is for the next start)
+    static const bool forced = getenv("REGPU_MEASURE_FORCE_ARENA") != nullptr;
+    stablegeo::BeginFrame(!off && arenaSetting && !forced && g_r.physical && WriteWatchUnavailable());
     if (off || !arenaSetting)
         return nullptr;
     // Where the write watch can't work (guest memory shared with the GPU can't be made read-only:
     // the main PC's 4070 and the FX's GTX 970), the arena would have to hash every buffer each frame
     // to see changes: 65 fps on the FX against 80 read in place. Read in place instead, from the
     // frame after the first failure. Without zero-copy the arena is the only way: it hashes.
-    if (g_r.physical && WriteWatchUnavailable() && !getenv("REGPU_MEASURE_FORCE_ARENA")) // measurement: keep the arena (hashing)
+    if (g_r.physical && WriteWatchUnavailable() && !forced) // measurement: keep the arena (hashing)
     {
         static bool logged = false;
         if (!logged)
@@ -3985,6 +3998,232 @@ uint64_t VertexCache(uint32_t address, uint32_t bytes, bool& arenaHit)
     std::lock_guard textureLock(g_textureMutex);
     return VertexCacheLocked(address, bytes, arenaHit);
 }
+
+// Stable geometry in video memory: with guest memory mapped for the GPU and no write watch (VertexCacheBeginFrame),
+// large vertex buffers are read in place, over PCIe, in every draw: 65 MB of car a frame in the showroom, 5.2 ms of
+// GPU time on a 4070 against 1.9 from video memory, and 9 ms at 4K on a 4090 behind a PCIe 3.0 CPU. Here a buffer
+// that has not changed for a while gets a copy in the vertex arena, and a draw whose large buffers all have one reads
+// them there (its table 2 is the second pair of descriptors, t1 = the arena). Anything else is read in place as before.
+//
+// Finding changes: a helper thread checks the copies in use against guest memory, a batch per frame: spot reads of
+// every one, and the full hash of a few MB in rotation. A mismatch drops the copy, and the buffer is read in place from then on.
+// So the first time a buffer is rewritten while it is being drawn it can show its old content for some frames (one or
+// two, or about 15 for a small change the spot reads miss: a new tyre mark). One that was not drawn
+// for some frames may have been streamed over (another piece of track at the same address): it is read in place until
+// its full hash has been checked again.
+// FM2_NO_STABLE_GEOMETRY=1 (live): off. FM2_VERTEX_VERIFY=1 hashes every copy at its use and logs stale ones.
+namespace stablegeo
+{
+constexpr uint64_t kStableFrames = 60, kGapFrames = 3, kForgetFrames = 600;
+constexpr uint64_t kCopyBudget = 1 << 20, kRotateBudget = 4 << 20, kVerifyBudget = 12 << 20;
+struct Entry
+{
+    const uint8_t* source = nullptr;
+    uint32_t bytes = 0;
+    uint64_t offset = ~0ull; // in the arena; kept when the copy is dropped, for the next one
+    uint64_t hash = 0, spots = 0;
+    uint64_t seenFrame = ~0ull, stableSince = 0, retryFrame = 0, readyFrame = 0;
+    uint64_t distrustBatch = 0; // trusted again by a full check of a later batch than this
+    uint64_t result = ~0ull;    // this frame's answer
+    bool resident = false, trusted = false;
+};
+struct Job
+{
+    Entry* entry;
+    const uint8_t* source;
+    uint64_t hash, spots;
+    uint32_t bytes;
+    bool full, match;
+};
+std::unordered_map<uint64_t, Entry> g_entries;
+std::vector<Entry*> g_active; // residents drawn this frame
+std::vector<Job> g_jobs;      // the helper's while g_state is 1
+std::atomic<int> g_state{ 0 }; // 0 idle, 1 a batch to check, 2 checked
+uint64_t g_batch = 1, g_cursor = 0, g_used = 0, g_copied = 0;
+bool g_on = false, g_full = false;
+uint64_t g_statHits = 0, g_statDraws = 0, g_statDropped = 0, g_statStale = 0, g_statResident = 0;
+
+uint64_t Spots(const uint8_t* data, uint32_t bytes)
+{
+    return ContentHash(data, bytes, std::max<size_t>(256, (bytes / 24) & ~size_t(3)));
+}
+
+void Helper()
+{
+    for (;;)
+    {
+        g_state.wait(0);
+        g_state.wait(2);
+        if (g_state.load(std::memory_order_acquire) != 1)
+            continue;
+        for (Job& j : g_jobs)
+            j.match = Spots(j.source, j.bytes) == j.spots && (!j.full || XXH3_64bits(j.source, j.bytes) == j.hash);
+        g_state.store(2, std::memory_order_release);
+        g_state.notify_all();
+    }
+}
+
+bool Supported()
+{
+    static const bool ok = [] {
+        D3D12_FEATURE_DATA_ARCHITECTURE a{};
+        const bool uma = FAILED(g_r.device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, &a, sizeof(a))) || a.UMA;
+        const uint32_t threads = std::thread::hardware_concurrency();
+        const bool on = !uma && threads >= 8 && RendererDrawWorkers() == 0;
+        Log("stable geometry: %s", on ? "on (unchanging vertex buffers are copied to video memory)" : uma ? "off (the GPU shares system memory)" : "off (too few CPU threads)");
+        if (on)
+            std::thread(Helper).detach();
+        return on;
+    }();
+    return ok;
+}
+
+// At a frame's start, before its draws: takes the helper's answers and hands it the next batch.
+void BeginFrame(bool allowed)
+{
+    static LiveSwitch off("FM2_NO_STABLE_GEOMETRY");
+    g_on = allowed && !off && g_vertexArena.buffer && Supported();
+    g_copied = 0;
+    if (!g_on)
+    {
+        g_active.clear();
+        return;
+    }
+    if (g_state.load(std::memory_order_acquire) == 1)
+    {
+        g_active.clear(); // still checking (a slow machine, or a very short frame): this frame's go with the next batch
+        return;
+    }
+    for (const Job& j : g_jobs)
+    {
+        Entry& e = *j.entry;
+        if (!e.resident || e.hash != j.hash)
+            continue;
+        if (!j.match)
+        {
+            e.resident = e.trusted = false;
+            e.stableSince = g_r.frame;
+            e.retryFrame = ~0ull; // it changes while in use (tyre marks, a damaged car): in place from here on (see Find)
+            g_statDropped++;
+        }
+        else if (j.full && g_batch > e.distrustBatch)
+            e.trusted = true;
+    }
+    g_jobs.clear();
+    if (g_full)
+    {
+        Log("stable geometry: full, starting over (%zu buffers)", g_entries.size());
+        g_entries.clear();
+        g_active.clear();
+        g_used = 0;
+        g_full = false;
+    }
+    g_used = std::max(g_used, g_vertexArena.used);
+    uint64_t rotate = 0, verify = 0, resident = 0;
+    const size_t n = g_active.size();
+    size_t next = g_cursor;
+    for (size_t i = 0; i < n; i++)
+    {
+        Entry& e = *g_active[(g_cursor + i) % n];
+        if (!e.resident)
+            continue;
+        resident += e.bytes;
+        Job j{ &e, e.source, e.hash, e.spots, e.bytes, false, false };
+        if (!e.trusted)
+        {
+            if ((j.full = verify < kVerifyBudget))
+                verify += e.bytes;
+        }
+        else if (rotate < kRotateBudget)
+        {
+            j.full = true;
+            rotate += e.bytes;
+            next = g_cursor + i + 1;
+        }
+        g_jobs.push_back(j);
+    }
+    g_statResident = resident;
+    g_cursor = n ? next % n : 0;
+    g_active.clear();
+    g_batch++;
+    if (!g_jobs.empty())
+    {
+        g_state.store(1, std::memory_order_release);
+        g_state.notify_all();
+    }
+    else
+        g_state.store(0, std::memory_order_release);
+}
+
+// Where this buffer's copy is in the arena, ~0 to read it in place.
+uint64_t Find(uint32_t address, uint32_t bytes, Entry*& entry)
+{
+    Entry& e = g_entries[uint64_t(address) << 32 | bytes];
+    entry = &e;
+    if (e.seenFrame == g_r.frame)
+        return e.result;
+    const bool gap = e.seenFrame == ~0ull || g_r.frame - e.seenFrame > kGapFrames;
+    if (e.retryFrame && (e.seenFrame == ~0ull || g_r.frame - e.seenFrame > kForgetFrames))
+        e.retryFrame = 0; // unused for long: probably something else at this address now
+    e.seenFrame = g_r.frame;
+    e.result = ~0ull;
+    if (!e.resident)
+    {
+        if (gap)
+            e.stableSince = g_r.frame;
+        return ~0ull;
+    }
+    if (gap)
+    {
+        e.trusted = false;
+        e.distrustBatch = g_batch;
+    }
+    g_active.push_back(&e);
+    if (!e.trusted || g_r.frame < e.readyFrame)
+        return ~0ull;
+    if (static LiveSwitch verify("FM2_VERTEX_VERIFY"); verify && XXH3_64bits(e.source, bytes) != e.hash && g_statStale++ < 40)
+        Log("stable geometry: %08X (%u bytes) stale in frame %llu, spots %s", address, bytes, (unsigned long long)g_r.frame,
+            Spots(e.source, bytes) == e.spots ? "same" : "differ");
+    return e.result = e.offset;
+}
+
+// A buffer read in place this frame: copied into the arena (at the frame's end) once it has been stable for a while.
+void Consider(uint32_t address, uint32_t bytes, Entry& e)
+{
+    if (e.resident || g_full || g_r.frame < e.retryFrame || g_r.frame - e.stableSince < kStableFrames || bytes > (32u << 20) ||
+        (g_copied && g_copied + bytes > kCopyBudget))
+        return;
+    if (e.offset == ~0ull)
+    {
+        const uint64_t at = (g_used + 255) & ~255ull;
+        if (at + bytes > VertexArena::kBytes)
+        {
+            g_full = true;
+            return;
+        }
+        e.offset = at;
+        g_used = at + bytes;
+    }
+    const UINT64 ring = RingAlloc((bytes + 15) & ~15u, 16);
+    if (ring == ~0ull)
+        return;
+    e.source = GuestPtr<uint8_t>(GpuPhysToGuest(address));
+    e.bytes = bytes;
+    // Hashed before it is copied: a write in between leaves the copy newer than its hash, which the checks see.
+    e.hash = XXH3_64bits(e.source, bytes);
+    e.spots = Spots(e.source, bytes);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    memcpy(Frame().ringCpu + ring, e.source, bytes);
+    g_vertexArena.pending.push_back({ Frame().ring.Get(), ring, e.offset, bytes });
+    g_copied += bytes;
+    e.resident = true;
+    e.trusted = false; // until a full check after the copy
+    e.distrustBatch = g_batch;
+    e.readyFrame = g_r.frame + 1;
+}
+}
+
+ID3D12Resource* StableGeometryArena() { return stablegeo::g_on ? g_vertexArena.buffer.Get() : nullptr; }
 
 // Compile activity, for the on-screen overlay and FM2_PERF.
 struct CompileStats
@@ -11966,6 +12205,8 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     LiveSwitch &clearFetch = g_sw_FM2_CLEAR_FETCH_TABLE; // A/B
     if (clearFetch)
         memset(vc->vf, 0, sizeof(vc->vf));
+    // Stable geometry (stablegeo): this draw's large buffers with a copy in the arena, and how many without.
+    uint32_t stableSlots[96], stableOffsets[96], stableCount = 0, inPlaceCount = 0;
     for (uint32_t k : vs.info.vertexFetchConstants)
     {
         const uint32_t d0 = gpureg::Get(gpureg::FetchConstants + k * 2), d1 = gpureg::Get(gpureg::FetchConstants + k * 2 + 1);
@@ -11974,8 +12215,24 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         // rewritten before the GPU runs this frame, so they are copied.
         LiveSwitch &noDirect = g_sw_FM2_NO_DIRECT_FETCH;
         static const uint32_t directBytes = getenv("FM2_DIRECT_FETCH_KB") ? uint32_t(atoi(getenv("FM2_DIRECT_FETCH_KB"))) * 1024u : kDirectFetchBytes;
-        if (g_r.physical && !g_vertexCacheThisFrame && !noDirect && bytes >= directBytes && !DynamicBuffer(address, bytes))
+        uint64_t stableAt = ~0ull;
+        stablegeo::Entry* stable = nullptr;
+        const bool large = g_r.physical && !g_vertexCacheThisFrame && !noDirect && bytes >= directBytes;
+        if (large && stablegeo::g_on && !C().worker)
+            stableAt = stablegeo::Find(address, bytes, stable);
+        if (large && (stableAt != ~0ull || !DynamicBuffer(address, bytes)))
         {
+            if (stableAt != ~0ull && stableCount < 96)
+            {
+                stableSlots[stableCount] = k;
+                stableOffsets[stableCount++] = uint32_t(stableAt);
+            }
+            else
+            {
+                inPlaceCount++;
+                if (stable)
+                    stablegeo::Consider(address, bytes, *stable);
+            }
             // FM2_TRACE_DIRECT=1: remember the in-place buffers of depth-only draws and check at the next
             // frame's end whether the game rewrote them (the GPU reads them later than the draw is recorded).
             LiveSwitch &traceDirect = g_sw_FM2_TRACE_DIRECT;
@@ -11997,6 +12254,8 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
             vc->vf[k][3] = 0;
             continue;
         }
+        if (stable)
+            stable->stableSince = g_r.frame; // (being rewritten)
         // Not mapped: large buffers from the GPU's vertex arena (see VertexArena), read through t1.
         if (g_vertexCacheThisFrame && !noDirect && bytes >= directBytes)
         {
@@ -12213,6 +12472,16 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         vc->vte[1] = 1u | (prim == 6 ? 2u : 0u) | (prim == 13 ? 64u : 0u) | (is32 ? 4u : 0u) | (indexSource == 2 ? 8u : 0u) | ((dmaSize >> 30) << 4);
         vc->vte[2] = dmaBase & 0x1FFFFFFF & ~(is32 ? 3u : 1u);
         vc->vte[3] = gpureg::Get(VGT_INDX_OFFSET);
+    }
+    // Every large buffer has a copy in video memory, and the shader reads no indices from guest memory: t1 is the arena.
+    const bool stableDraw = stableCount && !inPlaceCount && (indexedCount || !directIndex || indexSource == 2);
+    if (stableDraw)
+        for (uint32_t i = 0; i < stableCount; i++)
+            vc->vf[stableSlots[i]][0] = stableOffsets[i];
+    if (stablegeo::g_on && !C().worker && (stableCount || inPlaceCount))
+    {
+        stablegeo::g_statDraws++;
+        stablegeo::g_statHits += stableDraw;
     }
     // The window scissor marks a tall pass (PassHeight); this draw may be its first, so check before the
     // target size is taken (else the vertices are placed for 720 rows in a taller viewport: the career
@@ -12810,7 +13079,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     C().list->SetGraphicsRootConstantBufferView(1, f.ring->GetGPUVirtualAddress() + (psHit ? pr.offset : psOffset));
     if (motion)
         C().list->SetGraphicsRootConstantBufferView(5, motionPrevious);
-    if (const D3D12_GPU_DESCRIPTOR_HANDLE t2 = Gpu(g_r.srvHeap.Get(), f.descriptorBase, g_r.srvStride); t2.ptr != ds.table2.ptr)
+    if (const D3D12_GPU_DESCRIPTOR_HANDLE t2 = Gpu(g_r.srvHeap.Get(), f.descriptorBase + (stableDraw ? 2 : 0), g_r.srvStride); t2.ptr != ds.table2.ptr)
     {
         ds.table2 = t2;
         C().list->SetGraphicsRootDescriptorTable(2, t2);
@@ -14319,6 +14588,13 @@ void RendererOnSwapImpl(uint64_t frameNumber, uint32_t frontBuffer)
                 generated, st.msaa, st.smaa, st.maxFps, st.vsync ? "on" : "off");
         }
         g_logSceneFrames = 0;
+        if (stablegeo::g_on)
+        {
+            Log("stable geometry: %.0f%% of draws with large buffers read video memory; %.1f MB of copies in use, %llu dropped after a change, %llu stale (checked with FM2_VERTEX_VERIFY only)",
+                100.0 * double(stablegeo::g_statHits) / double(std::max<uint64_t>(stablegeo::g_statDraws, 1)), double(stablegeo::g_statResident) / 1048576.0,
+                (unsigned long long)stablegeo::g_statDropped, (unsigned long long)stablegeo::g_statStale);
+            stablegeo::g_statHits = stablegeo::g_statDraws = stablegeo::g_statDropped = stablegeo::g_statStale = 0;
+        }
         if (g_vertexArena.buffer && !frameMs.empty())
             Log("vertex arena: %.1f MB hashed, %.2f MB uploaded a frame, %llu MB of %llu used", double(g_vertexArena.hashed) / frameMs.size() / 1048576.0,
                 double(g_vertexArena.uploaded) / frameMs.size() / 1048576.0, (unsigned long long)(g_vertexArena.used >> 20),
